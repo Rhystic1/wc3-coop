@@ -209,11 +209,9 @@
 #define KEY_STATE_TBL_VA     0x4b2180u  // BYTE[128] live keyboard scancode state table
 
 // wc3en.dll (Enhancement Patch) data-pointer offsets for HD movie playback
-// (FUN_10032d30 / FUN_10032a10 / FUN_100324a0) and input pump (FUN_1003da90).
+// (Play_HD_Movie_Sequence) and input pump, resolved dynamically at runtime
+// via PE section scanning (with known-version fallback).
 // Hooked strictly via wc3en's own mutable data pointers (zero code bytes touched).
-#define WC3EN_POLL_INPUT_OFF 0x54abcu   // function pointer DAT_10054abc -> 0x00482920
-#define WC3EN_HD_MOVIE_OFF   0x549b8u   // pointer DAT_100549b8: active LibVlc_Movie object
-#define WC3EN_ESC_DOWN_OFF   0x54541u   // byte DAT_10054541: wc3en keyboard ESC down state
 #define WC3EN_POLL_INPUT_EXP 0x00482920u
 
 #define SCREEN_TICK_SLOT_VA  0x49ceb0u
@@ -3119,6 +3117,10 @@ static gump_evt_fn      g_branch_key_orig;
 static movie_frame_fn   g_movie_frame_orig;
 static poll_input_fn    g_wc3en_poll_orig;
 static BYTE            *g_wc3en_base;
+static HMODULE          g_wc3en_resolved_mod;
+static DWORD            g_wc3en_poll_off;      // function pointer -> 0x00482920 (v0.16.2: 0x53b58, legacy: 0x54abc)
+static DWORD            g_wc3en_hd_movie_off;  // active LibVlc_Movie* head (v0.16.2: 0x53a44, legacy: 0x549b8)
+static DWORD            g_wc3en_esc_down_off;  // wc3en keyboard ESC down byte (v0.16.2: 0x535c9, legacy: 0x54541)
 static gump_evt_fn      g_saveload_act_orig;
 static gump_evt_fn      g_simlist_click_orig;
 static gump_evt_fn      g_simlist_cmd_orig;
@@ -3193,19 +3195,341 @@ static BYTE *gf_top_branch_modal(void)
     return NULL;
 }
 
+typedef struct {
+    DWORD rva;
+    DWORD sz;
+} wc3en_sec_t;
+
+static DWORD wc3en_read_u32(const BYTE *p)
+{
+    return (DWORD)p[0] |
+           ((DWORD)p[1] << 8) |
+           ((DWORD)p[2] << 16) |
+           ((DWORD)p[3] << 24);
+}
+
+static int wc3en_rva_in_ranges(DWORD rva, DWORD len, const wc3en_sec_t *secs, int n)
+{
+    int i;
+    if (rva + len < rva) return 0;
+    for (i = 0; i < n; i++) {
+        DWORD end = secs[i].rva + secs[i].sz;
+        if (end >= secs[i].rva && rva >= secs[i].rva && rva + len <= end)
+            return 1;
+    }
+    return 0;
+}
+
+static int wc3en_poll_slot_valid(const BYTE *base, DWORD rva, DWORD poll_exp, DWORD relay_va)
+{
+    DWORD val;
+    if (!rva || IsBadReadPtr(base + rva, 4)) return 0;
+    val = wc3en_read_u32(base + rva);
+    return (val == poll_exp || (relay_va != 0 && val == relay_va));
+}
+
+// Dynamically locate wc3en.dll's poll-input function pointer, active
+// LibVlc_Movie* linked-list head, and ESC key-down byte by parsing PE
+// headers and scanning executable sections for their defining instruction
+// sequences, with base-relocation awareness and a known-version fallback.
+static int wc3en_scan_image(const BYTE *base, DWORD base_va, DWORD poll_exp,
+                            DWORD relay_va, DWORD *out_poll, DWORD *out_hd,
+                            DWORD *out_esc, const char **out_src,
+                            int *out_loop_matches)
+{
+    static const struct {
+        const char *name;
+        DWORD poll_off;
+        DWORD hd_off;
+        DWORD esc_off;
+    } k_known[] = {
+        { "fallback:v0.16.2", 0x53b58u, 0x53a44u, 0x535c9u },
+        { "fallback:legacy",  0x54abcu, 0x549b8u, 0x54541u },
+    };
+    const IMAGE_DOS_HEADER *dos;
+    const IMAGE_NT_HEADERS32 *nt;
+    const IMAGE_SECTION_HEADER *sec;
+    wc3en_sec_t code_secs[4];
+    wc3en_sec_t data_secs[8];
+    int n_code = 0, n_data = 0;
+    DWORD img_sz;
+    WORD nsec, i;
+    DWORD poll_off = 0, hd_off = 0, esc_off = 0, hd_only_off = 0;
+    int poll_ambig = 0, loop_matches = 0, loop_ambig = 0, hd_only_ambig = 0;
+    int used_fallback = 0;
+    const char *src = "none";
+
+    *out_poll = 0;
+    *out_hd = 0;
+    *out_esc = 0;
+    if (out_src) *out_src = src;
+    if (out_loop_matches) *out_loop_matches = 0;
+
+    if (!base || IsBadReadPtr(base, sizeof(IMAGE_DOS_HEADER))) return 0;
+    dos = (const IMAGE_DOS_HEADER *)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE ||
+        dos->e_lfanew < (LONG)sizeof(IMAGE_DOS_HEADER) ||
+        dos->e_lfanew > 0x10000)
+        return 0;
+
+    if (IsBadReadPtr(base + dos->e_lfanew, sizeof(IMAGE_NT_HEADERS32))) return 0;
+    nt = (const IMAGE_NT_HEADERS32 *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+        return 0;
+
+    img_sz = nt->OptionalHeader.SizeOfImage;
+    nsec = nt->FileHeader.NumberOfSections;
+    if (img_sz < 0x1000 || nsec == 0 || nsec > 64) return 0;
+
+    sec = IMAGE_FIRST_SECTION(nt);
+    if (IsBadReadPtr(sec, (SIZE_T)nsec * sizeof(IMAGE_SECTION_HEADER))) return 0;
+
+    for (i = 0; i < nsec; i++) {
+        DWORD rva = sec[i].VirtualAddress;
+        DWORD sz = sec[i].Misc.VirtualSize;
+        DWORD ch = sec[i].Characteristics;
+        if (sec[i].SizeOfRawData > sz) sz = sec[i].SizeOfRawData;
+        if (rva >= img_sz) continue;
+        if (sz > img_sz - rva) sz = img_sz - rva;
+        if (sz == 0) continue;
+        if ((ch & IMAGE_SCN_MEM_EXECUTE) && n_code < 4) {
+            code_secs[n_code].rva = rva;
+            code_secs[n_code].sz = sz;
+            n_code++;
+        } else if ((ch & IMAGE_SCN_MEM_WRITE) && !(ch & IMAGE_SCN_MEM_EXECUTE) && n_data < 8) {
+            data_secs[n_data].rva = rva;
+            data_secs[n_data].sz = sz;
+            n_data++;
+        }
+    }
+    if (n_code == 0 || n_data == 0) return 0;
+
+    // 1) Find mov dword ptr ds:[poll_va], 0x00482920 (c7 05 <va32> 20 29 48 00).
+    {
+        BYTE exp_b[4];
+        int s;
+        exp_b[0] = (BYTE)(poll_exp & 0xffu);
+        exp_b[1] = (BYTE)((poll_exp >> 8) & 0xffu);
+        exp_b[2] = (BYTE)((poll_exp >> 16) & 0xffu);
+        exp_b[3] = (BYTE)((poll_exp >> 24) & 0xffu);
+
+        for (s = 0; s < n_code; s++) {
+            const BYTE *code = base + code_secs[s].rva;
+            DWORD sz = code_secs[s].sz;
+            DWORD off;
+            if (sz < 10 || IsBadReadPtr(code, sz)) continue;
+            for (off = 0; off + 10 <= sz; off++) {
+                if (code[off] == 0xc7 && code[off + 1] == 0x05 &&
+                    code[off + 6] == exp_b[0] && code[off + 7] == exp_b[1] &&
+                    code[off + 8] == exp_b[2] && code[off + 9] == exp_b[3]) {
+                    DWORD va = wc3en_read_u32(code + off + 2);
+                    DWORD rva;
+                    if (va < base_va) continue;
+                    rva = va - base_va;
+                    if (!wc3en_rva_in_ranges(rva, 4, data_secs, n_data)) continue;
+                    if (!wc3en_poll_slot_valid(base, rva, poll_exp, relay_va)) continue;
+                    if (poll_off == 0) {
+                        poll_off = rva;
+                    } else if (poll_off != rva) {
+                        poll_ambig = 1;
+                    }
+                }
+            }
+        }
+    }
+    if (poll_ambig) poll_off = 0;
+
+    // 2) Scan call dword ptr ds:[poll_va] (ff 15 <poll_va>) sites for the
+    //    Play_HD_Movie_Sequence loop body referencing esc_down and hd_movie.
+    if (poll_off != 0) {
+        DWORD poll_va = base_va + poll_off;
+        int s;
+        for (s = 0; s < n_code; s++) {
+            const BYTE *code = base + code_secs[s].rva;
+            DWORD sz = code_secs[s].sz;
+            DWORD off;
+            if (sz < 6 || IsBadReadPtr(code, sz)) continue;
+            for (off = 0; off + 6 <= sz; off++) {
+                DWORD win_start, win_end, k;
+                if (code[off] != 0xff || code[off + 1] != 0x15 ||
+                    wc3en_read_u32(code + off + 2) != poll_va)
+                    continue;
+
+                win_start = off + 6;
+                win_end = win_start + 128;
+                if (win_end > sz) win_end = sz;
+
+                for (k = win_start; k + 5 <= win_end; k++) {
+                    DWORD load_len = 0, hd_va = 0, hd_rva;
+                    int reg_idx = -1;
+                    DWORD m, chk_end;
+                    int has_3d = 0, has_3c = 0;
+                    DWORD j, site_esc = 0;
+
+                    if (code[k] == 0xa1) {
+                        load_len = 5;
+                        reg_idx = 0;
+                        hd_va = wc3en_read_u32(code + k + 1);
+                    } else if (code[k] == 0x8b && k + 6 <= win_end &&
+                               (code[k + 1] & 0xc7) == 0x05) {
+                        reg_idx = (int)((code[k + 1] >> 3) & 7);
+                        if (reg_idx == 4) continue;
+                        load_len = 6;
+                        hd_va = wc3en_read_u32(code + k + 2);
+                    } else {
+                        continue;
+                    }
+
+                    if (hd_va < base_va) continue;
+                    hd_rva = hd_va - base_va;
+                    if (!wc3en_rva_in_ranges(hd_rva, 4, data_secs, n_data)) continue;
+
+                    chk_end = k + load_len + 16;
+                    if (chk_end > win_end) chk_end = win_end;
+                    for (m = k + load_len; m + 4 <= chk_end; m++) {
+                        if (code[m] == 0x80 &&
+                            code[m + 1] == (BYTE)(0x78 | reg_idx) &&
+                            code[m + 3] == 0x00) {
+                            if (code[m + 2] == 0x3d) has_3d = 1;
+                            else if (code[m + 2] == 0x3c) has_3c = 1;
+                        }
+                    }
+                    if (!has_3d || !has_3c) continue;
+
+                    // Track the last valid cmp byte ptr ds:[esc_va], 0 before hd_load.
+                    for (j = win_start; j + 7 <= k; j++) {
+                        if (code[j] == 0x80 && code[j + 1] == 0x3d && code[j + 6] == 0x00) {
+                            DWORD eva = wc3en_read_u32(code + j + 2);
+                            DWORD erva;
+                            if (eva < base_va) continue;
+                            erva = eva - base_va;
+                            if (!wc3en_rva_in_ranges(erva, 1, data_secs, n_data)) continue;
+                            site_esc = erva;
+                        }
+                    }
+
+                    if (site_esc != 0) {
+                        if (loop_matches == 0) {
+                            hd_off = hd_rva;
+                            esc_off = site_esc;
+                            loop_matches = 1;
+                        } else if (hd_off == hd_rva && esc_off == site_esc) {
+                            loop_matches++;
+                        } else {
+                            loop_ambig = 1;
+                        }
+                    } else {
+                        if (hd_only_off == 0) hd_only_off = hd_rva;
+                        else if (hd_only_off != hd_rva) hd_only_ambig = 1;
+                    }
+                }
+            }
+        }
+    }
+    if (loop_ambig) {
+        hd_off = 0;
+        esc_off = 0;
+        loop_matches = 0;
+    }
+    if (hd_off == 0 && !hd_only_ambig && hd_only_off != 0)
+        hd_off = hd_only_off;
+
+    if (poll_off && hd_off && esc_off) {
+        src = "scan";
+    } else {
+        int k_idx;
+        for (k_idx = 0; k_idx < (int)(sizeof(k_known) / sizeof(k_known[0])); k_idx++) {
+            DWORD kp = k_known[k_idx].poll_off;
+            DWORD kh = k_known[k_idx].hd_off;
+            DWORD ke = k_known[k_idx].esc_off;
+            if (poll_off != 0 && kp != poll_off) continue;
+            if (hd_off != 0 && kh != hd_off) continue;
+            if (esc_off != 0 && ke != esc_off) continue;
+            if (!wc3en_rva_in_ranges(kp, 4, data_secs, n_data) ||
+                !wc3en_rva_in_ranges(kh, 4, data_secs, n_data) ||
+                !wc3en_rva_in_ranges(ke, 1, data_secs, n_data))
+                continue;
+            if (!wc3en_poll_slot_valid(base, kp, poll_exp, relay_va)) continue;
+            used_fallback = (poll_off || hd_off || esc_off) ? 2 : 1;
+            if (!poll_off) poll_off = kp;
+            if (!hd_off) hd_off = kh;
+            if (!esc_off) esc_off = ke;
+            src = (used_fallback == 2) ? "scan+fallback" : k_known[k_idx].name;
+            break;
+        }
+    }
+
+    *out_poll = poll_off;
+    *out_hd = hd_off;
+    *out_esc = esc_off;
+    if (out_src) *out_src = src;
+    if (out_loop_matches) *out_loop_matches = loop_matches;
+    return (poll_off && hd_off && esc_off) ? 1 : 0;
+}
+
+static void __cdecl wc3en_poll_input_relay(void);
+
+static int wc3en_resolve_offsets(HMODULE h_wc3en)
+{
+    static DWORD last_fail_sig;
+    static int   last_fail_logged;
+    BYTE *base = (BYTE *)h_wc3en;
+    DWORD poll_off = 0, hd_off = 0, esc_off = 0;
+    const char *src = "none";
+    int loop_matches = 0;
+    int ok;
+    char buf[160];
+
+    if (!h_wc3en) return 0;
+    if (g_wc3en_resolved_mod == h_wc3en &&
+        g_wc3en_poll_off && g_wc3en_hd_movie_off && g_wc3en_esc_down_off)
+        return 1;
+
+    ok = wc3en_scan_image(base, (DWORD)(size_t)base, WC3EN_POLL_INPUT_EXP,
+                          (DWORD)(size_t)&wc3en_poll_input_relay,
+                          &poll_off, &hd_off, &esc_off, &src, &loop_matches);
+    g_wc3en_base = base;
+    g_wc3en_poll_off = poll_off;
+    g_wc3en_hd_movie_off = hd_off;
+    g_wc3en_esc_down_off = esc_off;
+
+    if (ok) {
+        g_wc3en_resolved_mod = h_wc3en;
+        wsprintfA(buf, "wc3en offsets resolved (%s, loops=%d): base=%p poll=0x%lx hd=0x%lx esc=0x%lx\r\n",
+                  src, loop_matches, base, (unsigned long)poll_off,
+                  (unsigned long)hd_off, (unsigned long)esc_off);
+        log_crit(buf);
+        return 1;
+    }
+
+    {
+        DWORD sig = poll_off ^ (hd_off << 1) ^ (esc_off << 2) ^ (DWORD)(size_t)h_wc3en;
+        if (!last_fail_logged || sig != last_fail_sig) {
+            last_fail_logged = 1;
+            last_fail_sig = sig;
+            wsprintfA(buf, "wc3en offsets incomplete (%s): base=%p poll=0x%lx hd=0x%lx esc=0x%lx\r\n",
+                      src, base, (unsigned long)poll_off,
+                      (unsigned long)hd_off, (unsigned long)esc_off);
+            log_crit(buf);
+        }
+    }
+    return 0;
+}
+
 // Check whether wc3en.dll currently has an actively playing LibVlc_Movie.
-// Note: FUN_10032a10 does NOT clear DAT_100549b8 to NULL on normal exit;
-// instead FUN_1003a0e0 sets *(BYTE *)(node+0x3c) = 1 when playing and
-// FUN_100320b0 sets *(BYTE *)(node+0x3c) = 0 on all linked nodes (*node)
-// when stopped. *(void **)(node+0x0c) is the unique libvlc_media_player_t*.
+// Note: Play_HD_Movie_Sequence does NOT clear its global pointer to NULL on normal exit;
+// instead it sets *(BYTE *)(node+0x3c) = 1 when playing and clears *(BYTE *)(node+0x3c) = 0
+// on all linked nodes (*node) when stopped. *(void **)(node+0x0c) is libvlc_media_player_t*.
 static int gf_wc3en_hd_movie_playing(void **out_token)
 {
     BYTE *base = g_wc3en_base;
+    DWORD hd_off = g_wc3en_hd_movie_off;
     BYTE *node;
     int guard;
     if (out_token) *out_token = NULL;
-    if (!base || IsBadReadPtr(base + WC3EN_HD_MOVIE_OFF, 4)) return 0;
-    node = *(BYTE **)(base + WC3EN_HD_MOVIE_OFF);
+    if (!base || !hd_off || IsBadReadPtr(base + hd_off, 4)) return 0;
+    node = *(BYTE **)(base + hd_off);
     for (guard = 0; node && guard < 16; guard++) {
         if (IsBadReadPtr(node, 0x40)) break;
         if (node[0x3c] != 0) {
@@ -5068,8 +5392,9 @@ static void __cdecl wc3en_poll_input_relay(void)
 
     if (!g_mode_client) {
         if (playing) {
-            int esc_down = !IsBadReadPtr(base + WC3EN_ESC_DOWN_OFF, 1) &&
-                           (*(BYTE *)(base + WC3EN_ESC_DOWN_OFF) != 0);
+            DWORD esc_off = g_wc3en_esc_down_off;
+            int esc_down = esc_off && !IsBadReadPtr(base + esc_off, 1) &&
+                           (*(BYTE *)(base + esc_off) != 0);
             int game_esc = !IsBadReadPtr((void *)GF_KEYDOWN_ESC_VA, 1) &&
                            (*(BYTE *)GF_KEYDOWN_ESC_VA != 0);
             int skip_flag = !IsBadReadPtr((void *)GF_MOVIE_SKIP_VA, 1) &&
@@ -5220,8 +5545,8 @@ static void __cdecl wc3en_poll_input_relay(void)
                     // Block independent client ESC / double-click skip during synced HD movie
                     if (!IsBadWritePtr((void *)GF_MOVIE_SKIP_VA, 1))
                         *(BYTE *)GF_MOVIE_SKIP_VA = 0;
-                    if (!IsBadWritePtr(base + WC3EN_ESC_DOWN_OFF, 1))
-                        *(BYTE *)(base + WC3EN_ESC_DOWN_OFF) = 0;
+                    if (g_wc3en_esc_down_off && !IsBadWritePtr(base + g_wc3en_esc_down_off, 1))
+                        *(BYTE *)(base + g_wc3en_esc_down_off) = 0;
                     if (!IsBadWritePtr((void *)GF_KEYDOWN_ESC_VA, 1))
                         *(BYTE *)GF_KEYDOWN_ESC_VA = 0;
                 }
@@ -5575,7 +5900,7 @@ void wc3net_install(HMODULE game)
             gf_read_int(UI_SCREEN_OBJ_VA, 0) != 0 &&
             gf_read_int(UI_VIEWPORT_VA, 0) != 0) {
             HMODULE h_wc3en = GetModuleHandleA("wc3en.dll");
-            if (h_wc3en) g_wc3en_base = (BYTE *)h_wc3en;
+            if (h_wc3en) wc3en_resolve_offsets(h_wc3en);
             g_screen_slam_orig = (screen_slam_fn)SCREEN_SLAM_EXP;
             if (install_vtable_hook((BYTE **)SCREEN_SLAM_SLOT_VA, SCREEN_SLAM_EXP,
                                     (void *)&screen_slam_relay, "screen_slam_relay")) {
@@ -5682,10 +6007,9 @@ void wc3net_install(HMODULE game)
                                 (void *)&simlist_cmd_relay, "simlist_cmd_relay");
             {
                 HMODULE h_wc3en = GetModuleHandleA("wc3en.dll");
-                if (h_wc3en) {
-                    g_wc3en_base = (BYTE *)h_wc3en;
+                if (h_wc3en && wc3en_resolve_offsets(h_wc3en) && g_wc3en_poll_off) {
                     g_wc3en_poll_orig = (poll_input_fn)WC3EN_POLL_INPUT_EXP;
-                    install_vtable_hook((BYTE **)(g_wc3en_base + WC3EN_POLL_INPUT_OFF),
+                    install_vtable_hook((BYTE **)(g_wc3en_base + g_wc3en_poll_off),
                                         WC3EN_POLL_INPUT_EXP,
                                         (void *)&wc3en_poll_input_relay,
                                         "wc3en_poll_input_relay");
